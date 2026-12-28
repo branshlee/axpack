@@ -1,0 +1,15 @@
+[package]
+name = "axpack"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+authors = ["Bransh Lee <49665527+branshLEE@users.noreply.github.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/branshLEE/axpack"
+description = "Bounded, single-writer, pure-SHA-256 content-addressed immutable pack store in safe Rust with zero external dependencies"
+readme = "README.md"
+keywords = ["storage", "content-addressed", "sha256", "immutable", "pack"]
+categories = ["data-structures", "filesystem"]
+
+[dependencies]
+# Zero external dependencies: pure Rust std + built-in FIPS 180-4 SHA-256.

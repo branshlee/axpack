@@ -1,0 +1,8 @@
+# Known Limitations — `axpack` v0.1.0
+
+1. **4-Pack Active Capacity Cap:** v0.1.0 enforces `MAX_ACTIVE_PACKS = 4` (`<= 256 MiB` raw pack data) so full single-pass `verify()` and `recover()` always fit strictly inside the `265 MiB` cumulative `IoBudget`. Writing a 5th pack fails closed with `StoreFull`; `> 4` candidate packs on disk fail closed with `TooManyCandidatePacks` without silent truncation or deletion.
+2. **Verified Platform Scope (`macOS arm64` Only in v0.1.0):** All automated tests in v0.1.0 ran offline on `macOS arm64` (`rustc 1.100.1`). Linux `ext4`/`xfs` durability and real `SIGKILL` crash testing have **not** been executed in v0.1.0 and are NOT claimed.
+3. **No Compaction / GC / Multi-Writer / Encryption / CRC32C:** Intentionally excluded from v0.1.0 to keep the format and verification surface minimal and auditable.
+4. **In-Memory Pack Encoding on Write:** While `verify()` and `recover()` stream packs with a fixed `16 KiB` buffer, `encode_pack()` constructs the new pack buffer in memory before staging (bounded by `<= max_pack_bytes = 64 MiB`).
+5. **Safe Rust & Crypto Scope:** `#![forbid(unsafe_code)]` applies strictly to `axpack`'s own source code (not Rust `std`). The built-in pure-Rust SHA-256 implementation implements FIPS 180-4 for content addressing and corruption detection only and is NOT a FIPS-certified or constant-time cryptographic module.
+6. **Stale Lock Handling:** Because `store.lock` uses atomic `O_CREAT | O_EXCL`, an unclean process crash (`SIGKILL`) can leave a stale `store.lock` file requiring explicit operator inspection/removal before re-opening with `Store::open_for_recovery()`.
