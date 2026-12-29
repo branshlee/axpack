@@ -1,5 +1,7 @@
 # `axpack`
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25734600.svg)](https://doi.org/10.5281/zenodo.25734600)
+
 A bounded, single-writer, pure-SHA-256 content-addressed immutable pack store in safe Rust (`#![forbid(unsafe_code)]`, **zero external crate dependencies**, `edition = "2024"`, `rust-version = "1.100.1"`).
 
 `axpack` provides deterministic immutable pack/index/manifest binary encoding, verified reads (`get()` always recomputes payload `SHA-256`), and single-pass `IoBudget`-bounded `verify()` and `recover()` routines with mathematically proven worst-case I/O bounds.
@@ -69,8 +71,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - **NOT** a distributed database, replicated log, multi-writer store, or encrypted vault.
 - **NOT** cryptographic authentication/MAC or FIPS-validated cryptography (`Sha256` is a pure-Rust FIPS 180-4 implementation used strictly for content addressing and corruption detection).
-- **NO** power-loss, disk-firmware, NFS/SMB, Windows NTFS, or Linux `ext4`/`xfs` hardware durability claims in v0.1.0.
-- **Verified Environment (v0.1.0):** Verified strictly offline on `macOS arm64` with `rustc 1.100.1` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `16/16` Debug & Release tests, `basic_roundtrip` example). Linux `ext4`/`xfs` durability testing has **not** been executed in this release.
+- **NO** hardware power-loss, disk-firmware, NFS/SMB, or Windows NTFS durability claims in v0.1.0.
+- **Verified Environment (v0.1.0):** Verified strictly offline on `macOS arm64` and `Debian 13 Linux arm64` (under network-isolated `unshare --net` namespaces on `ext4`) with `rustc 1.100.1` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `16/16` Debug & Release tests, `basic_roundtrip` example, plus Linux `ext4` OS-level `SIGKILL` crash-cutpoint recovery verification). Hardware power-cut storage-controller volatility remains outside v0.1.0 software-VM test scope.
+
+## Citation & Permanent Archive
+
+- **v0.1.0 Permanent DOI (Zenodo):** [`10.5281/zenodo.25734600`](https://doi.org/10.5281/zenodo.25734600)
+- **All-Versions Concept DOI:** [`10.5281/zenodo.25734599`](https://doi.org/10.5281/zenodo.25734599)
+- See [CITATION.cff](CITATION.cff) for structured citation metadata.
 
 ## License
 
