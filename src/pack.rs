@@ -83,6 +83,8 @@ pub struct EncodedPack {
 
 /// Deterministically encode unique objects sorted by `ObjectId` into a v1 `.axpack` byte buffer.
 ///
+/// Enforces `payloads.len() <= limits.max_pack_entries` BEFORE allocating intermediate vectors
+/// so oversized raw batches (even with duplicates) fail closed with bounded memory.
 /// Deduplicates identical payloads within the batch so identical logical sets yield bit-for-bit
 /// identical `.axpack` and `.axidx` outputs.
 pub fn encode_pack(
@@ -91,6 +93,16 @@ pub fn encode_pack(
     limits: &ResourceLimits,
 ) -> Result<EncodedPack, AxpackError> {
     limits.validate()?;
+
+    let raw_count = u64::try_from(payloads.len())
+        .map_err(|_| AxpackError::ArithmeticOverflow("raw batch len u64"))?;
+    if raw_count > u64::from(limits.max_pack_entries) {
+        return Err(AxpackError::LimitExceeded {
+            field: "max_pack_entries",
+            actual: raw_count,
+            limit: u64::from(limits.max_pack_entries),
+        });
+    }
 
     let mut keyed: Vec<(ObjectId, &[u8])> = Vec::with_capacity(payloads.len());
     for payload in payloads {
@@ -202,7 +214,8 @@ pub struct VerifiedPackSummary {
 /// Validates:
 /// - Exact `file_len` against `limits.max_pack_bytes` and `>= PACK_HEADER_BYTES + PACK_FOOTER_BYTES`;
 /// - 32-byte pack header magic, version, zero flags/reserved, digest algo, and optional `expected_pack_id`;
-/// - Every record frame header (`REC1`, zero flags/reserved, `payload_len <= max_object_bytes`),
+/// - Every record frame header (`RECORD_MAGIC = 0x5245_4331`, mnemonic `"REC1"`, little-endian wire
+///   bytes `[0x31, 0x43, 0x45, 0x52]` / ASCII `"1CER"`, zero flags/reserved, `payload_len <= max_object_bytes`),
 ///   recomputing `SHA-256(payload)` and checking equality with stored `object_id`;
 /// - 48-byte footer magic (`AXPKEND1`), `entry_count`, zero reserved, `body_sha256`;
 /// - Exact EOF (zero trailing bytes);

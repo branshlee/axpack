@@ -1,11 +1,14 @@
-//! `axpack` v0.1 — Bounded single-writer pure-SHA-256 content-addressed immutable pack store.
+//! `axpack` v0.2 — Bounded single-writer pure-SHA-256 content-addressed immutable pack store.
 //!
 //! Safety & Scope:
 //! - `#![forbid(unsafe_code)]`, zero external crate dependencies (pure Rust `std`).
-//! - Enforces frozen v0.1 limits (`<= 1 MiB` object, `<= 64 MiB` pack, `<= 16,384` entries/pack,
-//!   `<= 2 MiB` index, `<= 64 KiB` manifest, `<= 4` active/candidate packs, `<= 265 MiB` single-pass `IoBudget`).
+//! - Enforces configured `ResourceLimits` (default `ResourceLimits::v0_1()`: `<= 1 MiB` object,
+//!   `<= 64 MiB` pack, `<= 16,384` entries/pack, `<= 2 MiB` index, `<= 64 KiB` manifest,
+//!   `<= 4` active/candidate packs, `<= 265 MiB` single-pass `IoBudget`; plus v0.2 runtime cap
+//!   `MAX_STORE_DIR_ENTRIES = 64` per managed subdirectory).
 //! - Pure FIPS 180-4 SHA-256 for content addressing and corruption detection only (NOT encryption or MAC).
-//! - Verified on macOS arm64 / POSIX local filesystem semantics; Linux ext4/xfs power-loss durability is NOT claimed.
+//! - Verified offline on macOS arm64 and Debian 13 Linux arm64 (`ext4`, OS-level `SIGKILL` crash recovery);
+//!   hardware power-loss, storage-controller cache, NFS/SMB, and Windows NTFS durability are NOT claimed.
 
 #![forbid(unsafe_code)]
 
@@ -17,9 +20,10 @@ pub mod manifest;
 pub mod pack;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -27,7 +31,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 
 use crate::digest::ObjectId;
 use crate::error::AxpackError;
-use crate::format::{IoBudget, ResourceLimits};
+use crate::format::{IoBudget, MAX_STORE_DIR_ENTRIES, ResourceLimits};
 use crate::index::{IndexEntry, decode_index, encode_index};
 use crate::manifest::{CommittedPackDescriptor, Manifest, RecoveryReport, VerificationReport};
 use crate::pack::{encode_pack, read_verified_record, verify_pack_stream_single_pass};
@@ -37,32 +41,49 @@ const STAGING_DIR: &str = "staging";
 const MANIFEST_FILE: &str = "manifest.axmf";
 const STAGED_MANIFEST_FILE: &str = "manifest.tmp";
 const LOCK_FILE: &str = "store.lock";
+const LOCK_PROTOCOL_V2_PREFIX: &[u8] = b"axpack-lock-v2\n";
+const LOCK_INIT_RECORD_MAX_BYTES: usize = 128;
+static LOCK_INIT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 type IndexMap = BTreeMap<ObjectId, (u64, IndexEntry)>;
 
-/// Handle to a bounded local `axpack` store holding the single-writer exclusive `store.lock`.
+/// Handle to a bounded local `axpack` store holding the single-writer kernel-enforced `store.lock`.
 #[derive(Debug)]
 pub struct Store {
     root: PathBuf,
     limits: ResourceLimits,
-    lock_path: PathBuf,
+    _lock_file: File,
     manifest: Manifest,
     index_map: IndexMap,
     unrecovered: bool,
+    #[cfg(test)]
+    fail_next_root_sync: bool,
 }
 
 impl Drop for Store {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        // Release the OS kernel flock cleanly WITHOUT unlinking store.lock (prevents flock unlink races
+        // and matches automatic kernel lock release after SIGKILL when no inherited/duplicated fd survives).
+        let _ = self._lock_file.unlock();
     }
 }
 
 impl Store {
     /// Open or initialize a bounded `axpack` store with single-writer exclusive `store.lock`.
     ///
-    /// Fails closed on invalid limits, symlink/hardlink violations, lock contention, or corrupt
-    /// committed manifest/index files. Use [`Store::open_for_recovery`] to recover from a corrupt
-    /// manifest or mid-publish crash state.
+    /// Anchors `root` to an immutable canonical absolute path before any store I/O so later working
+    /// directory changes cannot detach operations from the locked store directory. On Unix, enforces
+    /// `0700` on `root`, `packs/`, and `staging/`, validates and tightens `store.lock` (`0o7133 == 0`
+    /// -> fd-based `fchmod 0600`), and when `manifest.axmf` exists, enforces `0600` on
+    /// `manifest.axmf` and each committed `.axidx` and `.axpack` referenced by `manifest.axmf`.
+    /// Unreferenced files in `packs/` are permission-checked when enumerated by `recover()` or
+    /// during new-pack pre-checks in `put*()` (after verifying `staging/` is empty); uncommitted
+    /// entries in `staging/` cause new-pack `put*()` to fail closed immediately on non-empty
+    /// `staging/` and are per-entry permission-checked during `recover()`. Fails closed on invalid
+    /// limits, legacy non-v2 or empty `store.lock`, symlink/hardlink violations, lock contention, or
+    /// corrupt committed manifest/index files. Use [`Store::open_for_recovery`] to inspect
+    /// uncommitted artifacts or recover to a valid published manifest (or empty generation `0` when
+    /// absent); `recover()` does NOT repair a corrupt `manifest.axmf`.
     pub fn open(root: impl AsRef<Path>, limits: ResourceLimits) -> Result<Self, AxpackError> {
         let mut store = Self::open_for_recovery(root, limits)?;
         store.load_committed_state()?;
@@ -70,54 +91,47 @@ impl Store {
     }
 
     /// Open a store holding `store.lock` WITHOUT loading `manifest.axmf`, allowing [`Store::recover`]
-    /// to inspect and recover from an interrupted publish or corrupt manifest.
+    /// to verify committed state and classify uncommitted/orphan artifacts without promoting staged
+    /// manifests or repairing corrupt committed manifests.
     pub fn open_for_recovery(
         root: impl AsRef<Path>,
         limits: ResourceLimits,
     ) -> Result<Self, AxpackError> {
         limits.validate()?;
-        let root_buf = root.as_ref().to_path_buf();
+        let raw_root = root.as_ref();
+        let abs_root = if raw_root.is_absolute() {
+            raw_root.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| AxpackError::Io(e.to_string()))?
+                .join(raw_root)
+        };
 
-        ensure_safe_dir(&root_buf)?;
+        ensure_safe_dir(&abs_root)?;
+        #[cfg(unix)]
+        let pre_root_meta =
+            fs::symlink_metadata(&abs_root).map_err(|e| AxpackError::Io(e.to_string()))?;
+        let root_buf = fs::canonicalize(&abs_root).map_err(|e| AxpackError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            let canon_meta =
+                fs::symlink_metadata(&root_buf).map_err(|e| AxpackError::Io(e.to_string()))?;
+            if canon_meta.dev() != pre_root_meta.dev() || canon_meta.ino() != pre_root_meta.ino() {
+                return Err(AxpackError::UnsafePath(
+                    "store root identity changed during canonicalization",
+                ));
+            }
+        }
+
         ensure_safe_dir(&root_buf.join(PACKS_DIR))?;
         ensure_safe_dir(&root_buf.join(STAGING_DIR))?;
 
-        let lock_path = root_buf.join(LOCK_FILE);
-        // Reject pre-existing symlink at lock path before atomic O_CREAT|O_EXCL open
-        if let Ok(meta) = fs::symlink_metadata(&lock_path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(AxpackError::UnsafePath("store.lock is a symlink"));
-        }
-
-        let mut lock_opts = OpenOptions::new();
-        lock_opts.write(true).create_new(true);
-        #[cfg(unix)]
-        lock_opts.mode(0o600);
-        let mut lock_file = lock_opts.open(&lock_path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                AxpackError::LockContention
-            } else {
-                AxpackError::Io(e.to_string())
-            }
-        })?;
-        let pid_line = format!("pid={}\n", std::process::id());
-        if let Err(e) = set_file_0600(&lock_path).and_then(|()| {
-            lock_file
-                .write_all(pid_line.as_bytes())
-                .and_then(|()| lock_file.sync_all())
-                .map_err(|io_err| AxpackError::Io(io_err.to_string()))
-        }) {
-            drop(lock_file);
-            let _ = fs::remove_file(&lock_path);
-            return Err(e);
-        }
-        drop(lock_file);
+        let lock_file = acquire_v2_store_lock(&root_buf)?;
 
         Ok(Self {
             root: root_buf,
             limits,
-            lock_path,
+            _lock_file: lock_file,
             manifest: Manifest {
                 generation: 0,
                 created_unix_s: 0,
@@ -125,10 +139,12 @@ impl Store {
             },
             index_map: BTreeMap::new(),
             unrecovered: true,
+            #[cfg(test)]
+            fail_next_root_sync: false,
         })
     }
 
-    /// Configured store root path.
+    /// Fixed canonical absolute store root path anchored at open time.
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
@@ -140,19 +156,32 @@ impl Store {
         self.limits
     }
 
-    /// Current committed manifest generation (`0` for an empty store).
+    /// Last confirmed in-memory committed manifest generation.
+    ///
+    /// Returns `0` for an empty store or a store freshly opened via [`Store::open_for_recovery`]
+    /// prior to its first [`Store::recover`]. After a post-rename root `sync_dir` failure or a
+    /// failed [`Store::recover`] call, retains the last confirmed snapshot until a subsequent
+    /// [`Store::recover`] (or reopening) reconciles on-disk state.
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.manifest.generation
     }
 
-    /// Number of currently committed active packs (`<= max_active_packs`).
+    /// Last confirmed in-memory count of committed active packs (`<= limits.max_active_packs`).
+    ///
+    /// Returns `0` prior to initial load/recovery, and retains the last confirmed snapshot after a
+    /// post-rename root `sync_dir` failure or failed [`Store::recover`] until a subsequent
+    /// [`Store::recover`] (or reopening) completes.
     #[must_use]
     pub fn active_pack_count(&self) -> u32 {
         u32::try_from(self.manifest.packs.len()).unwrap_or(u32::MAX)
     }
 
-    /// Number of unique committed objects indexed in the active manifest.
+    /// Last confirmed in-memory count of unique committed objects indexed in the active manifest.
+    ///
+    /// Returns `0` prior to initial load/recovery, and retains the last confirmed snapshot after a
+    /// post-rename root `sync_dir` failure or failed [`Store::recover`] until a subsequent
+    /// [`Store::recover`] (or reopening) completes.
     #[must_use]
     pub fn object_count(&self) -> usize {
         self.index_map.len()
@@ -161,8 +190,10 @@ impl Store {
     /// Insert a single immutable object and commit atomically.
     ///
     /// - Enforces `bytes.len() <= limits.max_object_bytes`.
-    /// - If `id` is already committed, reads and re-verifies the on-disk payload before returning `Ok(id)`.
-    /// - Fails closed with [`AxpackError::StoreFull`] BEFORE staging any files if `active_packs >= max_active_packs`.
+    /// - If `id` is already committed, reads and re-verifies the on-disk payload and returns `Ok(id)`
+    ///   without creating a new pack (bypassing new-pack capacity and staging checks).
+    /// - When adding a new pack, fails closed with [`AxpackError::StoreFull`] or
+    ///   [`AxpackError::UnsafePath`] (if `staging/` is non-empty) BEFORE staging any files.
     pub fn put(&mut self, bytes: &[u8]) -> Result<ObjectId, AxpackError> {
         let ids = self.put_batch(&[bytes])?;
         Ok(ids[0])
@@ -170,7 +201,10 @@ impl Store {
 
     /// Insert a batch of immutable objects into at most one new immutable pack atomically.
     ///
-    /// Returns the `ObjectId` of each input slice in caller order.
+    /// Returns the `ObjectId` of each input slice in caller order. Enforces
+    /// `payloads.len() <= limits.max_pack_entries` before allocation. Empty or all-deduplicated
+    /// batches return without creating a new pack; any batch adding new objects enforces
+    /// `active_packs < max_active_packs`, empty `staging/`, and candidate-pack caps pre-write.
     pub fn put_batch(&mut self, payloads: &[&[u8]]) -> Result<Vec<ObjectId>, AxpackError> {
         let now_s = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -190,6 +224,16 @@ impl Store {
         }
         if payloads.is_empty() {
             return Ok(Vec::new());
+        }
+
+        let raw_batch_len = u64::try_from(payloads.len())
+            .map_err(|_| AxpackError::ArithmeticOverflow("batch len u64 conversion"))?;
+        if raw_batch_len > u64::from(self.limits.max_pack_entries) {
+            return Err(AxpackError::LimitExceeded {
+                field: "max_pack_entries",
+                actual: raw_batch_len,
+                limit: u64::from(self.limits.max_pack_entries),
+            });
         }
 
         let mut all_ids = Vec::with_capacity(payloads.len());
@@ -265,8 +309,25 @@ impl Store {
                 "destination immutable pack/index file already exists",
             ));
         }
-        let (existing_disk_candidates, _, _) =
-            enumerate_store_candidates(&packs_dir, &staging_dir)?;
+        let (existing_disk_candidates, disk_packs_entries, _) = enumerate_store_candidates(
+            &packs_dir,
+            &staging_dir,
+            self.limits.max_recovery_candidate_packs,
+        )?;
+        let projected_packs_entries =
+            disk_packs_entries
+                .len()
+                .checked_add(2)
+                .ok_or(AxpackError::ArithmeticOverflow(
+                    "projected packs dir entries",
+                ))?;
+        if projected_packs_entries > MAX_STORE_DIR_ENTRIES {
+            return Err(AxpackError::LimitExceeded {
+                field: "max_store_dir_entries",
+                actual: u64::try_from(projected_packs_entries).unwrap_or(u64::MAX),
+                limit: u64::try_from(MAX_STORE_DIR_ENTRIES).unwrap_or(u64::MAX),
+            });
+        }
         let projected_candidates = existing_disk_candidates
             .checked_add(1)
             .ok_or(AxpackError::ArithmeticOverflow("projected candidate packs"))?;
@@ -323,16 +384,37 @@ impl Store {
         write_exclusive_synced(&tmp_mf_path, &manifest_raw)?;
         let final_mf_path = self.root.join(MANIFEST_FILE);
         fs::rename(&tmp_mf_path, &final_mf_path).map_err(|e| AxpackError::Io(e.to_string()))?;
-        sync_dir(&self.root)?;
 
-        // 5. Commit in-memory state
+        // Commit rename crossed on disk: mark store unrecovered IMMEDIATELY so that if sync_root_dir()
+        // fails, subsequent operations fail closed with RecoveryRequired rather than serving stale
+        // pre-commit in-memory state.
+        self.unrecovered = true;
+        self.sync_root_dir().map_err(|e| {
+            AxpackError::Io(format!(
+                "post-rename root directory sync failed; commit visibility indeterminate; call recover() or reopen: {e}"
+            ))
+        })?;
+
+        // 5. Commit in-memory state and restore recovered status ONLY after root sync succeeds
         for entry in encoded_pack.entries {
             self.index_map
                 .insert(entry.object_id, (next_pack_id, entry));
         }
         self.manifest = next_manifest;
+        self.unrecovered = false;
 
         Ok(all_ids)
+    }
+
+    fn sync_root_dir(&mut self) -> Result<(), AxpackError> {
+        #[cfg(test)]
+        if self.fail_next_root_sync {
+            self.fail_next_root_sync = false;
+            return Err(AxpackError::Io(
+                "injected root sync_dir failure".to_string(),
+            ));
+        }
+        sync_dir(&self.root)
     }
 
     /// Retrieve and SHA-256-verify an immutable object from committed state.
@@ -372,7 +454,8 @@ impl Store {
         Ok(self.index_map.contains_key(id))
     }
 
-    /// Perform complete single-pass bounded verification of committed state under `IoBudget` (`<= 265 MiB`).
+    /// Perform complete single-pass bounded verification of committed state under `IoBudget`
+    /// (`<= limits.max_verify_scan_bytes`; `265 MiB` default under `ResourceLimits::v0_1()`).
     ///
     /// Reads `manifest.axmf` once, each committed `.axidx` once, and each committed `.axpack` once
     /// (verifying every record frame, payload SHA-256, footer, and full-file SHA-256). Partial scan
@@ -444,26 +527,36 @@ impl Store {
         })
     }
 
-    /// Bounded single-pass recovery under `IoBudget` (`<= 265 MiB`).
+    /// Bounded single-pass recovery under `IoBudget` (`<= limits.max_recovery_scan_bytes`; `265 MiB` default).
     ///
-    /// - Enumerates all candidate packs across `packs/` and `staging/`; fails closed with
-    ///   [`AxpackError::TooManyCandidatePacks`] if distinct candidate packs exceed
-    ///   `max_recovery_candidate_packs` (`4`), without silent truncation or deleting unknown files.
+    /// - Enumerates candidate packs across `packs/` and `staging/` (up to `MAX_STORE_DIR_ENTRIES = 64`
+    ///   per subdirectory); fails closed immediately with [`AxpackError::TooManyCandidatePacks`] if
+    ///   distinct candidate packs exceed `limits.max_recovery_candidate_packs` (`4` default), without
+    ///   silent truncation or deleting unknown files.
     /// - Reads at most `2` manifests (`manifest.axmf` + optional `staging/manifest.tmp` for inspection),
     ///   verifying each distinct referenced pack/index AT MOST ONCE (zero double-reads).
     /// - Selects ONLY a completely verified published `manifest.axmf` (or empty generation `0` if
     ///   no `manifest.axmf` exists), never silently promoting an unrenamed `staging/manifest.tmp`,
     ///   and lists uncommitted/orphan artifacts without deleting unknown files.
+    /// - Transitions `Store` to an unrecovered state immediately on entry (`self.unrecovered = true`)
+    ///   and restores recovered status ONLY after every check, manifest decode, pack/index
+    ///   verification, and index rebuild succeeds, so any failed `recover()` blocks subsequent
+    ///   `get`/`contains`/`put*`/`verify` calls with [`AxpackError::RecoveryRequired`].
     pub fn recover(&mut self) -> Result<RecoveryReport, AxpackError> {
+        self.unrecovered = true;
         let mut budget = IoBudget::for_recover(&self.limits)?;
         let packs_dir = self.root.join(PACKS_DIR);
         let staging_dir = self.root.join(STAGING_DIR);
         ensure_safe_dir(&packs_dir)?;
         ensure_safe_dir(&staging_dir)?;
 
-        // 1. Enumerate all files in packs/ and staging/, rejecting symlinks/hardlinks
+        // 1. Enumerate files in packs/ and staging/ with strict directory-entry and immediate candidate caps
         let (total_candidates, disk_packs_entries, disk_staging_entries) =
-            enumerate_store_candidates(&packs_dir, &staging_dir)?;
+            enumerate_store_candidates(
+                &packs_dir,
+                &staging_dir,
+                self.limits.max_recovery_candidate_packs,
+            )?;
         budget.check_candidate_pack_count(total_candidates)?;
 
         // 2. Inspect published manifest.axmf (and optional uncommitted staging/manifest.tmp)
@@ -700,6 +793,7 @@ fn parse_pack_id_from_filename(name: &str, is_staging: bool) -> Option<u64> {
 fn enumerate_store_candidates(
     packs_dir: &Path,
     staging_dir: &Path,
+    max_recovery_candidate_packs: u32,
 ) -> Result<(u32, Vec<String>, Vec<String>), AxpackError> {
     let mut candidate_pack_ids: BTreeSet<u64> = BTreeSet::new();
     let mut extra_unknown_pack_count: u32 = 0;
@@ -710,8 +804,18 @@ fn enumerate_store_candidates(
         (packs_dir, PACKS_DIR, false, &mut disk_packs_entries),
         (staging_dir, STAGING_DIR, true, &mut disk_staging_entries),
     ] {
-        let mut names: Vec<String> = Vec::new();
+        let mut dir_entries_seen: usize = 0;
         for entry_res in fs::read_dir(dir).map_err(|e| AxpackError::Io(e.to_string()))? {
+            dir_entries_seen = dir_entries_seen
+                .checked_add(1)
+                .ok_or(AxpackError::ArithmeticOverflow("dir entry count"))?;
+            if dir_entries_seen > MAX_STORE_DIR_ENTRIES {
+                return Err(AxpackError::LimitExceeded {
+                    field: "max_store_dir_entries",
+                    actual: u64::try_from(dir_entries_seen).unwrap_or(u64::MAX),
+                    limit: u64::try_from(MAX_STORE_DIR_ENTRIES).unwrap_or(u64::MAX),
+                });
+            }
             let entry = entry_res.map_err(|e| AxpackError::Io(e.to_string()))?;
             let path = entry.path();
             let _ = check_safe_regular_file(&path)?;
@@ -719,10 +823,6 @@ fn enumerate_store_candidates(
                 .file_name()
                 .into_string()
                 .map_err(|_| AxpackError::UnsafePath("non-UTF-8 filename in store"))?;
-            names.push(name);
-        }
-        names.sort();
-        for name in names {
             if let Some(pid) = parse_pack_id_from_filename(&name, is_staging) {
                 candidate_pack_ids.insert(pid);
             } else if name.ends_with(".axpack") || name.ends_with(".pack") {
@@ -730,8 +830,19 @@ fn enumerate_store_candidates(
                     .checked_add(1)
                     .ok_or(AxpackError::ArithmeticOverflow("unknown pack count"))?;
             }
+            let total_so_far = u32::try_from(candidate_pack_ids.len())
+                .ok()
+                .and_then(|v| v.checked_add(extra_unknown_pack_count))
+                .ok_or(AxpackError::ArithmeticOverflow("candidate pack count"))?;
+            if total_so_far > max_recovery_candidate_packs {
+                return Err(AxpackError::TooManyCandidatePacks {
+                    found: total_so_far,
+                    limit: max_recovery_candidate_packs,
+                });
+            }
             list.push(format!("{prefix}/{name}"));
         }
+        list.sort();
     }
 
     let total_candidates = u32::try_from(candidate_pack_ids.len())
@@ -762,6 +873,12 @@ fn ensure_safe_dir(path: &Path) -> Result<(), AxpackError> {
             }
             if !meta.is_dir() {
                 return Err(AxpackError::UnsafePath("expected directory, found non-dir"));
+            }
+            #[cfg(unix)]
+            if (meta.permissions().mode() & 0o7777) != 0o700 {
+                return Err(AxpackError::UnsafePath(
+                    "existing store directory permissions must be 0700",
+                ));
             }
             Ok(())
         }
@@ -797,17 +914,24 @@ fn check_safe_regular_file(path: &Path) -> Result<fs::Metadata, AxpackError> {
         ));
     }
     #[cfg(unix)]
-    if meta.nlink() != 1 {
-        return Err(AxpackError::UnsafePath(
-            "hardlinked file (nlink != 1) prohibited in store",
-        ));
+    {
+        if meta.nlink() != 1 {
+            return Err(AxpackError::UnsafePath(
+                "hardlinked file (nlink != 1) prohibited in store",
+            ));
+        }
+        if (meta.permissions().mode() & 0o7777) != 0o600 {
+            return Err(AxpackError::UnsafePath(
+                "store file permissions must be 0600",
+            ));
+        }
     }
     Ok(meta)
 }
 
 /// Open a regular file safely, verifying `lstat` before open and re-verifying `fstat`
-/// (`is_file`, `nlink == 1`, and identical `(dev, ino)`) on the opened descriptor to close
-/// path-swap TOCTOU windows.
+/// (`is_file`, `nlink == 1`, `0600` on Unix, and identical `(dev, ino)`) on the opened descriptor
+/// to close path-swap TOCTOU windows.
 fn open_safe_regular_file(path: &Path) -> Result<(File, fs::Metadata), AxpackError> {
     let lmeta = check_safe_regular_file(path)?;
     let f = File::open(path).map_err(|e| {
@@ -828,6 +952,11 @@ fn open_safe_regular_file(path: &Path) -> Result<(File, fs::Metadata), AxpackErr
         if fmeta.nlink() != 1 {
             return Err(AxpackError::UnsafePath(
                 "opened descriptor is hardlinked (nlink != 1)",
+            ));
+        }
+        if (fmeta.permissions().mode() & 0o7777) != 0o600 {
+            return Err(AxpackError::UnsafePath(
+                "opened store file permissions must be 0600",
             ));
         }
         if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
@@ -901,7 +1030,7 @@ fn write_exclusive_synced(path: &Path, data: &[u8]) -> Result<(), AxpackError> {
             AxpackError::Io(e.to_string())
         }
     })?;
-    if let Err(e) = set_file_0600(path).and_then(|()| {
+    if let Err(e) = set_fd_0600(&f).and_then(|()| {
         f.write_all(data)
             .and_then(|()| f.sync_all())
             .map_err(|io_err| AxpackError::Io(io_err.to_string()))
@@ -911,6 +1040,380 @@ fn write_exclusive_synced(path: &Path, data: &[u8]) -> Result<(), AxpackError> {
         return Err(e);
     }
     Ok(())
+}
+
+fn read_lock_bytes_bounded(file: &mut File, max_bytes: usize) -> Result<Vec<u8>, AxpackError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| AxpackError::Io(e.to_string()))?;
+    let mut out = Vec::with_capacity(max_bytes.min(LOCK_INIT_RECORD_MAX_BYTES));
+    let mut chunk = [0u8; 64];
+    let limit = max_bytes.saturating_add(1);
+    while out.len() < limit {
+        let want = (limit - out.len()).min(chunk.len());
+        let n = file
+            .read(&mut chunk[..want])
+            .map_err(|e| AxpackError::Io(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn parse_verified_lock_init_filename(lock_bytes: &[u8]) -> Option<&str> {
+    if lock_bytes.len() > LOCK_INIT_RECORD_MAX_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(lock_bytes).ok()?;
+    let rest = text.strip_prefix("axpack-lock-v2\ninit=")?;
+    let (init_name, after_init) = rest.split_once('\n')?;
+    let pid_line = after_init.strip_prefix("pid=")?;
+    let pid_str = pid_line.strip_suffix('\n')?;
+    if pid_str.contains('\n') {
+        return None;
+    }
+    let tail = init_name.strip_prefix(".store.lock.init.")?;
+    let (name_pid_str, seq_str) = tail.split_once('.')?;
+    if name_pid_str.is_empty()
+        || seq_str.is_empty()
+        || !name_pid_str.bytes().all(|b| b.is_ascii_digit())
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let pid: u32 = name_pid_str.parse().ok()?;
+    let seq: u64 = seq_str.parse().ok()?;
+    if pid_str != name_pid_str {
+        return None;
+    }
+    if format!(".store.lock.init.{pid}.{seq}") != init_name {
+        return None;
+    }
+    Some(init_name)
+}
+
+#[cfg(unix)]
+fn recover_interrupted_lock_init_hardlink(
+    root_buf: &Path,
+    lock_file: &File,
+    lock_path: &Path,
+    lock_bytes: &[u8],
+    dev: u64,
+    ino: u64,
+) -> Result<(), AxpackError> {
+    // O(1) direct verification of the exact canonical init filename recorded and synced inside
+    // store.lock prior to hard_link (zero root directory scan; rejects any non-canonical or
+    // unrecorded hardlink untouched).
+    let Some(init_name) = parse_verified_lock_init_filename(lock_bytes) else {
+        return Err(AxpackError::UnsafePath("store.lock is hardlinked"));
+    };
+    let sibling_path = root_buf.join(init_name);
+    let meta = match fs::symlink_metadata(&sibling_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(AxpackError::UnsafePath("store.lock is hardlinked"));
+        }
+        Err(e) => return Err(AxpackError::Io(e.to_string())),
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || (meta.permissions().mode() & 0o7133) != 0
+        || meta.nlink() != 2
+        || meta.dev() != dev
+        || meta.ino() != ino
+    {
+        return Err(AxpackError::UnsafePath("store.lock is hardlinked"));
+    }
+    fs::remove_file(&sibling_path).map_err(|e| AxpackError::Io(e.to_string()))?;
+    sync_dir(root_buf)?;
+    let post_fmeta = lock_file
+        .metadata()
+        .map_err(|e| AxpackError::Io(e.to_string()))?;
+    let post_lmeta = fs::symlink_metadata(lock_path).map_err(|e| AxpackError::Io(e.to_string()))?;
+    if post_lmeta.file_type().is_symlink()
+        || !post_lmeta.is_file()
+        || post_fmeta.nlink() != 1
+        || post_lmeta.nlink() != 1
+        || post_lmeta.dev() != dev
+        || post_lmeta.ino() != ino
+    {
+        return Err(AxpackError::UnsafePath(
+            "store.lock remains hardlinked after init link cleanup",
+        ));
+    }
+    Ok(())
+}
+
+fn write_v2_lock_pid_suffix(lock_file: &mut File, pid_suffix: &str) -> Result<(), AxpackError> {
+    let prefix_len = u64::try_from(LOCK_PROTOCOL_V2_PREFIX.len())
+        .map_err(|_| AxpackError::ArithmeticOverflow("lock prefix len"))?;
+    let new_len = prefix_len
+        .checked_add(
+            u64::try_from(pid_suffix.len())
+                .map_err(|_| AxpackError::ArithmeticOverflow("pid suffix len"))?,
+        )
+        .ok_or(AxpackError::ArithmeticOverflow("lock file total len"))?;
+    lock_file
+        .seek(SeekFrom::Start(prefix_len))
+        .and_then(|_| lock_file.write_all(pid_suffix.as_bytes()))
+        .and_then(|()| lock_file.set_len(new_len))
+        .and_then(|()| lock_file.sync_all())
+        .map_err(|io_err| AxpackError::Io(io_err.to_string()))
+}
+
+fn acquire_v2_store_lock(root_buf: &Path) -> Result<File, AxpackError> {
+    let lock_path = root_buf.join(LOCK_FILE);
+    for _attempt in 0..2 {
+        let pre_meta = match fs::symlink_metadata(&lock_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AxpackError::UnsafePath("store.lock is a symlink"));
+                }
+                if !meta.is_file() {
+                    return Err(AxpackError::UnsafePath("store.lock is not a regular file"));
+                }
+                #[cfg(unix)]
+                {
+                    if meta.nlink() == 0 || meta.nlink() > 2 {
+                        return Err(AxpackError::UnsafePath("store.lock is hardlinked"));
+                    }
+                    if (meta.permissions().mode() & 0o7133) != 0 {
+                        return Err(AxpackError::UnsafePath(
+                            "store.lock has disallowed special, execute, or group/other write permissions",
+                        ));
+                    }
+                }
+                Some(meta)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(AxpackError::Io(e.to_string())),
+        };
+
+        if let Some(lmeta) = pre_meta {
+            // Existing store.lock path: open WITHOUT create/truncate, acquire kernel flock,
+            // re-verify post-lock fstat + lstat, verify v2 header, and update ONLY the PID suffix
+            // past LOCK_PROTOCOL_V2_PREFIX (NEVER set_len(0), preserving header across SIGKILL).
+            let mut lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|e| AxpackError::Io(e.to_string()))?;
+
+            let fmeta = lock_file
+                .metadata()
+                .map_err(|e| AxpackError::Io(e.to_string()))?;
+            if !fmeta.is_file() {
+                return Err(AxpackError::UnsafePath(
+                    "opened store.lock descriptor is not a regular file",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                if fmeta.nlink() == 0 || fmeta.nlink() > 2 {
+                    return Err(AxpackError::UnsafePath(
+                        "opened store.lock descriptor is hardlinked",
+                    ));
+                }
+                if (fmeta.permissions().mode() & 0o7133) != 0 {
+                    return Err(AxpackError::UnsafePath(
+                        "opened store.lock descriptor has disallowed permissions",
+                    ));
+                }
+                if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+                    return Err(AxpackError::UnsafePath(
+                        "store.lock replaced between lstat and open (TOCTOU)",
+                    ));
+                }
+            }
+
+            match lock_file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Err(AxpackError::LockContention),
+                Err(TryLockError::Error(e)) => return Err(AxpackError::Io(e.to_string())),
+            }
+
+            let post_fmeta = lock_file
+                .metadata()
+                .map_err(|e| AxpackError::Io(e.to_string()))?;
+            if !post_fmeta.is_file() {
+                return Err(AxpackError::UnsafePath(
+                    "locked store.lock descriptor is no longer a regular file",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                if post_fmeta.nlink() == 0
+                    || post_fmeta.nlink() > 2
+                    || post_fmeta.dev() != fmeta.dev()
+                    || post_fmeta.ino() != fmeta.ino()
+                {
+                    return Err(AxpackError::UnsafePath(
+                        "locked store.lock descriptor altered before or during try_lock",
+                    ));
+                }
+                let post_lmeta =
+                    fs::symlink_metadata(&lock_path).map_err(|e| AxpackError::Io(e.to_string()))?;
+                if post_lmeta.file_type().is_symlink()
+                    || !post_lmeta.is_file()
+                    || post_lmeta.nlink() == 0
+                    || post_lmeta.nlink() > 2
+                {
+                    return Err(AxpackError::UnsafePath(
+                        "store.lock altered after lock acquisition",
+                    ));
+                }
+                if post_lmeta.dev() != post_fmeta.dev() || post_lmeta.ino() != post_fmeta.ino() {
+                    return Err(AxpackError::UnsafePath(
+                        "store.lock inode changed between open and try_lock (TOCTOU)",
+                    ));
+                }
+            }
+
+            // Fail closed on legacy non-v2 or empty store.lock without modifying or unlinking anything.
+            let lock_bytes = read_lock_bytes_bounded(&mut lock_file, LOCK_INIT_RECORD_MAX_BYTES)?;
+            if !lock_bytes.starts_with(LOCK_PROTOCOL_V2_PREFIX) {
+                return Err(AxpackError::UnsafePath(
+                    "legacy non-v2 store.lock detected; stop all v0.1 writers and migrate before opening with v0.2",
+                ));
+            }
+
+            // If a prior initializer died between hard_link(.store.lock.init.<pid>.<seq> -> store.lock)
+            // and unlink(.store.lock.init.<pid>.<seq>), verify and remove ONLY the exact canonical init
+            // filename recorded inside store.lock in O(1) (no directory scan); any other hardlink or
+            // missing/mismatched init record fails closed without unlinking anything.
+            #[cfg(unix)]
+            if post_fmeta.nlink() == 2 {
+                recover_interrupted_lock_init_hardlink(
+                    root_buf,
+                    &lock_file,
+                    &lock_path,
+                    &lock_bytes,
+                    post_fmeta.dev(),
+                    post_fmeta.ino(),
+                )?;
+            }
+
+            // Tighten permissions via fd-based fchmod and update ONLY the PID suffix past offset 15,
+            // truncating strictly to >= LOCK_PROTOCOL_V2_PREFIX.len() AFTER write_all so the v2 header
+            // is never cleared on disk even under mid-update SIGKILL or I/O failure.
+            set_fd_0600(&lock_file)?;
+            let pid_suffix = format!("pid={}\n", std::process::id());
+            write_v2_lock_pid_suffix(&mut lock_file, &pid_suffix)?;
+            return Ok(lock_file);
+        }
+
+        // Initial creation: publish store.lock atomically with complete v2 header + canonical init
+        // record + active kernel lock so store.lock is NEVER visible at 0 bytes on disk and an
+        // interrupted hard_link -> unlink window can be recovered deterministically in O(1).
+        let pid = std::process::id();
+        #[cfg(unix)]
+        {
+            let mut created: Option<(String, PathBuf, File)> = None;
+            for _ in 0..1024 {
+                let init_seq = LOCK_INIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp_name = format!(".store.lock.init.{pid}.{init_seq}");
+                let tmp_path = root_buf.join(&tmp_name);
+                let mut opts = OpenOptions::new();
+                opts.read(true).write(true).create_new(true).mode(0o600);
+                match opts.open(&tmp_path) {
+                    Ok(f) => {
+                        created = Some((tmp_name, tmp_path, f));
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(AxpackError::Io(e.to_string())),
+                }
+            }
+            let Some((tmp_name, tmp_path, mut tmp_file)) = created else {
+                return Err(AxpackError::Io(
+                    "exhausted unique lock init filenames".to_string(),
+                ));
+            };
+            let init_body = format!("axpack-lock-v2\ninit={tmp_name}\npid={pid}\n");
+            if let Err(e) = set_fd_0600(&tmp_file)
+                .and_then(|()| {
+                    tmp_file
+                        .write_all(init_body.as_bytes())
+                        .and_then(|()| tmp_file.sync_all())
+                        .map_err(|io_err| AxpackError::Io(io_err.to_string()))
+                })
+                .and_then(|()| match tmp_file.try_lock() {
+                    Ok(()) => Ok(()),
+                    Err(TryLockError::WouldBlock) => Err(AxpackError::LockContention),
+                    Err(TryLockError::Error(io_err)) => Err(AxpackError::Io(io_err.to_string())),
+                })
+            {
+                drop(tmp_file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+
+            match fs::hard_link(&tmp_path, &lock_path) {
+                Ok(()) => {
+                    let unlink_res = fs::remove_file(&tmp_path);
+                    if let Err(e) = unlink_res {
+                        return Err(AxpackError::Io(e.to_string()));
+                    }
+                    sync_dir(root_buf)?;
+                    let post_fmeta = tmp_file
+                        .metadata()
+                        .map_err(|e| AxpackError::Io(e.to_string()))?;
+                    let post_lmeta = fs::symlink_metadata(&lock_path)
+                        .map_err(|e| AxpackError::Io(e.to_string()))?;
+                    if post_lmeta.file_type().is_symlink()
+                        || !post_lmeta.is_file()
+                        || post_fmeta.nlink() != 1
+                        || post_lmeta.nlink() != 1
+                        || post_lmeta.dev() != post_fmeta.dev()
+                        || post_lmeta.ino() != post_fmeta.ino()
+                    {
+                        return Err(AxpackError::UnsafePath(
+                            "newly created store.lock altered immediately after atomic link",
+                        ));
+                    }
+                    // Finalize steady-state body (axpack-lock-v2\npid=<pid>\n) now that nlink == 1.
+                    let pid_suffix = format!("pid={pid}\n");
+                    write_v2_lock_pid_suffix(&mut tmp_file, &pid_suffix)?;
+                    return Ok(tmp_file);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    drop(tmp_file);
+                    let _ = fs::remove_file(&tmp_path);
+                    // Another writer raced us and created store.lock; retry via existing-file branch.
+                    continue;
+                }
+                Err(e) => {
+                    drop(tmp_file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(AxpackError::Io(e.to_string()));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let lock_body = format!("axpack-lock-v2\npid={pid}\n");
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            match opts.open(&lock_path) {
+                Ok(mut f) => {
+                    match f.try_lock() {
+                        Ok(()) => {}
+                        Err(TryLockError::WouldBlock) => return Err(AxpackError::LockContention),
+                        Err(TryLockError::Error(e)) => return Err(AxpackError::Io(e.to_string())),
+                    }
+                    f.write_all(lock_body.as_bytes())
+                        .and_then(|()| f.sync_all())
+                        .map_err(|e| AxpackError::Io(e.to_string()))?;
+                    return Ok(f);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(AxpackError::Io(e.to_string())),
+            }
+        }
+    }
+    Err(AxpackError::LockContention)
 }
 
 fn sync_dir(path: &Path) -> Result<(), AxpackError> {
@@ -930,13 +1433,13 @@ fn set_dir_0700(_path: &Path) -> Result<(), AxpackError> {
 }
 
 #[cfg(unix)]
-fn set_file_0600(path: &Path) -> Result<(), AxpackError> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+fn set_fd_0600(file: &File) -> Result<(), AxpackError> {
+    file.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|e| AxpackError::Io(e.to_string()))
 }
 
 #[cfg(not(unix))]
-fn set_file_0600(_path: &Path) -> Result<(), AxpackError> {
+fn set_fd_0600(_file: &File) -> Result<(), AxpackError> {
     Ok(())
 }
 
@@ -947,10 +1450,11 @@ mod tests {
     use crate::format::{
         INDEX_ENTRY_BYTES, INDEX_FOOTER_BYTES, INDEX_HEADER_BYTES, MANIFEST_FOOTER_BYTES,
         MANIFEST_HEADER_BYTES, MANIFEST_PACK_DESC_BYTES, PACK_FOOTER_BYTES, PACK_HEADER_BYTES,
-        PACK_MAGIC, RECORD_OVERHEAD_BYTES,
+        PACK_MAGIC, RECORD_MAGIC_LE_BYTES, RECORD_OVERHEAD_BYTES,
     };
     use crate::index::validate_index_entries;
     use crate::pack::PackHeader;
+    use std::io::ErrorKind;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -962,13 +1466,28 @@ mod tests {
 
     impl TempDir {
         fn new(prefix: &str) -> Self {
-            let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::temp_dir();
             let pid = std::process::id();
-            let path = std::env::temp_dir().join(format!("axpack_test_{prefix}_{pid}_{n}"));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("create temp dir");
-            set_dir_0700(&path).expect("chmod 0700");
-            Self { path }
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            for _ in 0..1024 {
+                let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("axpack_test_{prefix}_{pid}_{nanos}_{n}"));
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                builder.mode(0o700);
+                match builder.create(&path) {
+                    Ok(()) => {
+                        set_dir_0700(&path).expect("chmod 0700");
+                        return Self { path };
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create temp dir: {e}"),
+                }
+            }
+            panic!("exhausted exclusive temp dir attempts");
         }
     }
 
@@ -976,6 +1495,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    fn write_test_file_0600(path: &Path, data: &[u8]) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(path).expect("open test file");
+        set_fd_0600(&f).expect("fchmod 0600");
+        f.write_all(data).expect("write test file");
     }
 
     #[test]
@@ -1022,14 +1551,14 @@ mod tests {
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
 
-        // Exact block padding boundaries: 55, 56, 63, 64, 65, 119, 120, 128 bytes cross-checked against /usr/bin/shasum
+        // Exact block padding boundaries: 55, 56, 63, 64, 65, 119, 120, 128 bytes cross-checked against shasum/sha256sum
         let td = TempDir::new("sha256_xcheck");
         for len in [0usize, 1, 55, 56, 63, 64, 65, 119, 120, 128, 4096] {
             let payload: Vec<u8> = (0..len).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
             let got_hex = ObjectId::of_bytes(&payload).to_hex();
             let fpath = td.path.join(format!("vec_{len}.bin"));
             fs::write(&fpath, &payload).expect("write vec");
-            let out = Command::new("/usr/bin/shasum")
+            let out = Command::new("shasum")
                 .args(["-a", "256"])
                 .arg(&fpath)
                 .output()
@@ -1409,9 +1938,9 @@ mod tests {
         let tmp_pack = td.path.join("staging/tmp-0000000000000002.pack");
         let tmp_mf = td.path.join("staging/manifest.tmp");
         let orphan_pack = td.path.join("packs/pack-0000000000000003.axpack");
-        fs::write(&tmp_pack, b"PARTIAL_INTERRUPTED_WRITE").expect("write tmp pack");
-        fs::write(&tmp_mf, b"CORRUPT_STAGED_MANIFEST").expect("write tmp mf");
-        fs::write(&orphan_pack, b"ORPHAN_PACK_UNCOMMITTED").expect("write orphan pack");
+        write_test_file_0600(&tmp_pack, b"PARTIAL_INTERRUPTED_WRITE");
+        write_test_file_0600(&tmp_mf, b"CORRUPT_STAGED_MANIFEST");
+        write_test_file_0600(&orphan_pack, b"ORPHAN_PACK_UNCOMMITTED");
 
         {
             let mut s = Store::open_for_recovery(&td.path, lim).expect("open for recovery");
@@ -1444,8 +1973,8 @@ mod tests {
         //    with TooManyCandidatePacks WITHOUT deleting any file!
         let p4 = td.path.join("packs/pack-0000000000000004.axpack");
         let p5 = td.path.join("packs/pack-0000000000000005.axpack");
-        fs::write(&p4, b"EXTRA4").expect("p4");
-        fs::write(&p5, b"EXTRA5").expect("p5");
+        write_test_file_0600(&p4, b"EXTRA4");
+        write_test_file_0600(&p5, b"EXTRA5");
         {
             let mut s = Store::open_for_recovery(&td.path, lim).expect("open for recovery 5");
             assert_eq!(
@@ -1459,5 +1988,93 @@ mod tests {
 
         // 4) Direct sha256 helper sanity
         assert_eq!(sha256(b"").len(), 32);
+    }
+
+    #[test]
+    fn post_rename_root_sync_failure_enters_unrecovered_and_recovers_cleanly() {
+        let lim = ResourceLimits::v0_1();
+        let td = TempDir::new("root_sync_fail");
+        let mut s = Store::open(&td.path, lim).expect("open");
+        let id1 = s.put(b"gen-1-payload").expect("put gen 1");
+        assert_eq!(s.generation(), 1);
+
+        // Inject root sync_dir failure right after atomic manifest rename
+        s.fail_next_root_sync = true;
+        let err = s.put(b"gen-2-indeterminate").unwrap_err();
+        match err {
+            AxpackError::Io(msg) => assert!(
+                msg.contains("indeterminate"),
+                "expected indeterminate commit error, got: {msg}"
+            ),
+            other => panic!("expected AxpackError::Io, got: {other:?}"),
+        }
+
+        // Before recover(), infallible accessors retain last confirmed pre-commit snapshot (1, 1, 1)
+        assert_eq!(s.generation(), 1);
+        assert_eq!(s.active_pack_count(), 1);
+        assert_eq!(s.object_count(), 1);
+
+        // Subsequent operations MUST fail closed with RecoveryRequired rather than serving stale gen 1
+        assert_eq!(s.get(&id1), Err(AxpackError::RecoveryRequired));
+        assert_eq!(s.contains(&id1), Err(AxpackError::RecoveryRequired));
+        assert_eq!(s.put(b"gen-3"), Err(AxpackError::RecoveryRequired));
+        assert_eq!(s.verify(), Err(AxpackError::RecoveryRequired));
+
+        // Explicit recover() reconciles in-memory state with the renamed gen 2 manifest on disk (2, 2, 2)
+        let rep = s.recover().expect("recover after root sync failure");
+        assert_eq!(rep.selected_generation, 2);
+        assert_eq!(s.generation(), 2);
+        assert_eq!(s.active_pack_count(), 2);
+        assert_eq!(s.object_count(), 2);
+        let id2 = ObjectId::of_bytes(b"gen-2-indeterminate");
+        assert_eq!(s.get(&id1).expect("get id1"), b"gen-1-payload");
+        assert_eq!(s.get(&id2).expect("get id2"), b"gen-2-indeterminate");
+        assert!(s.verify().expect("verify after recover").complete);
+    }
+
+    #[test]
+    fn v2_lock_pid_suffix_write_failure_preserves_header_and_committed_objects() {
+        let lim = ResourceLimits::v0_1();
+        let td = TempDir::new("v2_lock_pid_io_fail");
+        let id = {
+            let mut s = Store::open(&td.path, lim).expect("open");
+            s.put(b"survives-pid-suffix-io-error").expect("put")
+        };
+        let lock_path = td.path.join(LOCK_FILE);
+        let before = fs::read(&lock_path).expect("read lock before");
+        assert!(before.starts_with(LOCK_PROTOCOL_V2_PREFIX));
+
+        // Passing a read-only File descriptor to write_v2_lock_pid_suffix triggers a real OS write
+        // error at offset 15; bytes 0..15 MUST remain untouched and reopening MUST succeed cleanly.
+        let mut ro_file = File::open(&lock_path).expect("open lock read-only");
+        assert!(matches!(
+            write_v2_lock_pid_suffix(&mut ro_file, "pid=42\n"),
+            Err(AxpackError::Io(_))
+        ));
+        drop(ro_file);
+
+        let after = fs::read(&lock_path).expect("read lock after failed suffix write");
+        assert_eq!(after, before);
+        let s = Store::open(&td.path, lim).expect("reopen after failed PID suffix update");
+        assert_eq!(s.get(&id).expect("get"), b"survives-pid-suffix-io-error");
+        assert!(s.verify().expect("verify").complete);
+    }
+
+    #[test]
+    fn record_magic_on_disk_wire_bytes_match_le_1cer_and_format_v1() {
+        let lim = ResourceLimits::v0_1();
+        let enc = encode_pack(1, &[b"wire-byte-check"], &lim).expect("encode_pack");
+        let off = usize::try_from(PACK_HEADER_BYTES).expect("usize");
+        assert_eq!(&enc.bytes[off..off + 4], &RECORD_MAGIC_LE_BYTES);
+        assert_eq!(&enc.bytes[off..off + 4], b"1CER");
+        assert_eq!(
+            u32::from_le_bytes([
+                enc.bytes[off],
+                enc.bytes[off + 1],
+                enc.bytes[off + 2],
+                enc.bytes[off + 3],
+            ]),
+            crate::format::RECORD_MAGIC
+        );
     }
 }

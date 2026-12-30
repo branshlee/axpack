@@ -1,4 +1,4 @@
-//! Structured fail-closed error types for `axpack` v0.1.
+//! Structured fail-closed error types for `axpack` (format v1; default limits shared by v0.1.0 and v0.2.0).
 
 use std::fmt;
 
@@ -11,13 +11,14 @@ pub enum AxpackError {
         actual: u64,
         limit: u64,
     },
-    /// Store already reached `max_active_packs` (`4` in v0.1); rejected BEFORE staging any 5th pack.
+    /// Store already reached `max_active_packs` (`4` in default `ResourceLimits::v0_1()` profile);
+    /// rejected BEFORE staging any additional pack.
     StoreFull {
         active_packs: u32,
         max_active_packs: u32,
     },
-    /// More than `max_recovery_candidate_packs` (`4`) distinct candidate packs found on disk;
-    /// fails closed without silent truncation and without deleting unknown files.
+    /// More than `limits.max_recovery_candidate_packs` (`4` in default `ResourceLimits::v0_1()`)
+    /// distinct candidate packs found on disk; fails closed without silent truncation or deleting unknown files.
     TooManyCandidatePacks { found: u32, limit: u32 },
     /// Single-pass operational `IoBudget` invariant violated by attempting to scan the same pack/index twice.
     DoubleReadViolation {
@@ -32,9 +33,13 @@ pub enum AxpackError {
     ArithmeticOverflow(&'static str),
     /// Requested object ID was not found in committed state.
     NotFound,
-    /// Single-writer exclusive lock is held by another writer (or stale lock requires operator inspection).
+    /// Non-blocking OS kernel exclusive lock acquisition returned `WouldBlock`, indicating a
+    /// conflicting active kernel lock on `store.lock` (does not identify the lock holder).
     LockContention,
-    /// Store was opened via [`crate::Store::open_for_recovery`] and requires a successful `recover()` first.
+    /// Store is in an unrecovered state (opened via [`crate::Store::open_for_recovery`], following
+    /// an indeterminate post-rename root directory sync failure, or following a failed
+    /// [`crate::Store::recover`] call) and requires a successful `recover()` (or reopening) before
+    /// operations.
     RecoveryRequired,
     /// Disallowed symlink, hardlink, or unsafe filesystem entry detected.
     UnsafePath(&'static str),
@@ -75,7 +80,7 @@ impl fmt::Display for AxpackError {
             Self::LockContention => write!(f, "single-writer exclusive lock contention"),
             Self::RecoveryRequired => write!(
                 f,
-                "store opened for recovery requires recover() to complete before operations"
+                "store is unrecovered (open_for_recovery, post-rename sync failure, or failed recover); call recover() or reopen before operations"
             ),
             Self::UnsafePath(msg) => write!(f, "unsafe filesystem path: {msg}"),
             Self::Io(msg) => write!(f, "i/o error: {msg}"),

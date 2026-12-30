@@ -240,7 +240,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
-/// Fixed 32-byte content digest (SHA-256 in v0.1).
+/// Fixed 32-byte content digest (SHA-256 in format v1, shared by v0.1.0 and v0.2.0).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectId(pub [u8; 32]);
 

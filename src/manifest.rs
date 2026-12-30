@@ -7,7 +7,7 @@ use crate::format::{
     MANIFEST_MAGIC, MANIFEST_PACK_DESC_BYTES, ResourceLimits,
 };
 
-/// Descriptor of one immutable committed pack in `manifest.axmf` (`pack_count <= max_active_packs = 4`).
+/// Descriptor of one immutable committed pack in `manifest.axmf` (`pack_count <= limits.max_active_packs`, default `4`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedPackDescriptor {
     pub pack_id: u64,
@@ -292,7 +292,8 @@ impl Manifest {
     }
 }
 
-/// Machine-readable report returned by `Store::verify()` under cumulative `IoBudget` (`<= 265 MiB`).
+/// Machine-readable report returned by `Store::verify()` under cumulative `IoBudget`
+/// (bounded by `limits.max_verify_scan_bytes`; `265 MiB` default).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationReport {
     pub generation: u64,
@@ -305,7 +306,8 @@ pub struct VerificationReport {
     pub complete: bool,
 }
 
-/// Machine-readable report returned by `Store::recover()` under cumulative `IoBudget` (`<= 265 MiB`).
+/// Machine-readable report returned by `Store::recover()` under cumulative `IoBudget`
+/// (bounded by `limits.max_recovery_scan_bytes`; `265 MiB` default).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub selected_generation: u64,

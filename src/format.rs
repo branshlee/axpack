@@ -6,8 +6,13 @@ use crate::error::AxpackError;
 pub const PACK_MAGIC: [u8; 8] = *b"AXPKPACK";
 /// Neutral independent pack footer magic (`"AXPKEND1"`).
 pub const PACK_FOOTER_MAGIC: [u8; 8] = *b"AXPKEND1";
-/// Record frame magic (`"REC1"` little-endian).
+/// Record frame magic (`0x5245_4331`, mnemonic `"REC1"`, serialized little-endian as wire bytes `[0x31, 0x43, 0x45, 0x52]`, ASCII `"1CER"`).
 pub const RECORD_MAGIC: u32 = 0x5245_4331;
+/// Exact little-endian on-disk wire bytes for [`RECORD_MAGIC`].
+pub const RECORD_MAGIC_LE_BYTES: [u8; 4] = [0x31, 0x43, 0x45, 0x52];
+
+/// Maximum number of filesystem entries allowed inside each managed store subdirectory (`packs/`, `staging/`).
+pub const MAX_STORE_DIR_ENTRIES: usize = 64;
 
 /// Neutral independent index file magic (`"AXPKINDX"`).
 pub const INDEX_MAGIC: [u8; 8] = *b"AXPKINDX";
@@ -33,28 +38,29 @@ pub const MANIFEST_HEADER_BYTES: u64 = 40;
 pub const MANIFEST_PACK_DESC_BYTES: u64 = 96;
 pub const MANIFEST_FOOTER_BYTES: u64 = 40;
 
-/// Explicit resource bounds enforcing single-pass bounded v0.1 store geometry.
+/// Explicit resource bounds enforcing single-pass bounded format-v1 store geometry
+/// (default profile shared by `axpack` v0.1.0 and v0.2.0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceLimits {
-    /// Maximum payload size of a single immutable object (`1 MiB`).
+    /// Maximum payload size of a single immutable object (`1 MiB` default).
     pub max_object_bytes: u64,
-    /// Maximum total size of a single `.axpack` file (`64 MiB`).
+    /// Maximum total size of a single `.axpack` file (`64 MiB` default).
     pub max_pack_bytes: u64,
-    /// Maximum number of object records in a single `.axpack` file (`16,384`).
+    /// Maximum number of input items / object records in a single batch or `.axpack` file (`16,384` default).
     pub max_pack_entries: u32,
-    /// Maximum total size of a single `.axidx` file (`2 MiB`).
+    /// Maximum total size of a single `.axidx` file (`2 MiB` default).
     pub max_index_bytes: u64,
-    /// Maximum total size of `manifest.axmf` (`64 KiB`).
+    /// Maximum total size of `manifest.axmf` (`64 KiB` default).
     pub max_manifest_bytes: u64,
-    /// Maximum number of committed active packs in a v0.1 store (`4`).
+    /// Maximum number of committed active packs in a store (`4` default).
     pub max_active_packs: u32,
-    /// Maximum number of distinct candidate packs inspected during `recover()` (`4`).
+    /// Maximum number of distinct candidate packs inspected during `recover()` (`4` default).
     pub max_recovery_candidate_packs: u32,
-    /// Maximum cumulative pack-data bytes scanned across all packs (`256 MiB = 4 * 64 MiB`).
+    /// Maximum cumulative pack-data bytes scanned across all packs (`256 MiB = 4 * 64 MiB` default).
     pub max_pack_data_scan_bytes: u64,
-    /// Maximum total cumulative all-file `IoBudget` during `recover()` (`265 MiB`).
+    /// Maximum total cumulative all-file `IoBudget` during `recover()` (`265 MiB` default).
     pub max_recovery_scan_bytes: u64,
-    /// Maximum total cumulative all-file `IoBudget` during `verify()` (`265 MiB`).
+    /// Maximum total cumulative all-file `IoBudget` during `verify()` (`265 MiB` default).
     pub max_verify_scan_bytes: u64,
 }
 
@@ -65,7 +71,7 @@ impl Default for ResourceLimits {
 }
 
 impl ResourceLimits {
-    /// Default frozen resource limits for `axpack` v0.1.
+    /// Default frozen resource limits for format v1 (shared by `axpack` v0.1.0 and v0.2.0).
     #[must_use]
     pub const fn v0_1() -> Self {
         Self {
@@ -82,7 +88,8 @@ impl ResourceLimits {
         }
     }
 
-    /// Exact worst-case single-pass `verify()` total I/O: `1 * manifest + A * index + A * pack`.
+    /// Conservative capacity-sum upper bound for single-pass `verify()` total I/O:
+    /// `1 * max_manifest_bytes + A * max_index_bytes + A * max_pack_bytes`.
     pub fn worst_case_verify_bytes(&self) -> Result<u64, AxpackError> {
         let packs = u64::from(self.max_active_packs)
             .checked_mul(self.max_pack_bytes)
@@ -96,7 +103,8 @@ impl ResourceLimits {
             .ok_or(AxpackError::ArithmeticOverflow("total_verify_io"))
     }
 
-    /// Exact worst-case single-pass `recover()` total I/O: `2 * manifest + R * index + R * pack`.
+    /// Conservative capacity-sum upper bound for single-pass `recover()` total I/O:
+    /// `2 * max_manifest_bytes + R * max_index_bytes + R * max_pack_bytes`.
     pub fn worst_case_all_file_recovery_bytes(&self) -> Result<u64, AxpackError> {
         let packs = u64::from(self.max_recovery_candidate_packs)
             .checked_mul(self.max_pack_bytes)
@@ -147,6 +155,14 @@ impl ResourceLimits {
         if self.max_active_packs > self.max_recovery_candidate_packs {
             return Err(AxpackError::InvalidLimits(
                 "max_active_packs cannot exceed max_recovery_candidate_packs",
+            ));
+        }
+        let max_packs_dir_files = u64::from(self.max_active_packs)
+            .checked_mul(2)
+            .ok_or(AxpackError::ArithmeticOverflow("max_active_packs * 2"))?;
+        if max_packs_dir_files > u64::try_from(MAX_STORE_DIR_ENTRIES).unwrap_or(u64::MAX) {
+            return Err(AxpackError::InvalidLimits(
+                "max_active_packs * 2 exceeds MAX_STORE_DIR_ENTRIES (64)",
             ));
         }
         // Proof 1: Single max-size object must fit inside a single pack
@@ -263,7 +279,9 @@ pub struct IoBudget {
 }
 
 impl IoBudget {
-    /// Construct a single-pass `IoBudget` for `Store::verify()` (`<= 265 MiB` total, `<= 256 MiB` packs, `1` manifest).
+    /// Construct a single-pass `IoBudget` for `Store::verify()` enforced against
+    /// `limits.max_verify_scan_bytes` and `limits.max_pack_data_scan_bytes`
+    /// (`<= 265 MiB` total / `<= 256 MiB` packs under default `ResourceLimits::v0_1()`, `1` manifest).
     pub fn for_verify(limits: &ResourceLimits) -> Result<Self, AxpackError> {
         limits.validate()?;
         Ok(Self {
@@ -285,7 +303,9 @@ impl IoBudget {
         })
     }
 
-    /// Construct a single-pass `IoBudget` for `Store::recover()` (`<= 265 MiB` total, `<= 256 MiB` packs, `<= 2` manifests).
+    /// Construct a single-pass `IoBudget` for `Store::recover()` enforced against
+    /// `limits.max_recovery_scan_bytes` and `limits.max_pack_data_scan_bytes`
+    /// (`<= 265 MiB` total / `<= 256 MiB` packs under default `ResourceLimits::v0_1()`, `<= 2` manifests).
     pub fn for_recover(limits: &ResourceLimits) -> Result<Self, AxpackError> {
         limits.validate()?;
         Ok(Self {
